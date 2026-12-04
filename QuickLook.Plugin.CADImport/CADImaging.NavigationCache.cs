@@ -47,6 +47,9 @@ internal partial class CADImaging
     // Keep the last actually presented camera separate from the requested
     // camera. Only the latter is sent to the CAD worker.
     private const double MaxZoomUpscale = 1.5;
+    // Do not magnify a single overview pixel into a large coloured band
+    // while revealing a new part of the drawing during pan.
+    private const double MaxPanUpscale = 1.5;
     private Bitmap presentedFrame;
     private RectangleF presentedView;
     private bool zoomHeld;
@@ -320,21 +323,37 @@ internal partial class CADImaging
         return Area(covered) / upscale * Math.Pow(downscale, 0.35);
     }
 
-    private CadRenderResult ChooseFrame(RectangleF view, Size size, RectangleF region, CadRenderResult exclude = null)
+    private static double Upscale(CadRenderResult frame, RectangleF view)
+    {
+        return Math.Max((double)view.Width / frame.Request.RenderView.Width,
+            (double)view.Height / frame.Request.RenderView.Height);
+    }
+
+    private static bool AcceptableUpscale(CadRenderResult frame, RectangleF view, double maximum)
+    {
+        if (frame == null)
+            return false;
+        double ratio = Upscale(frame, view);
+        return ratio > 0 && !double.IsInfinity(ratio) && ratio <= maximum;
+    }
+
+    private CadRenderResult ChooseFrame(RectangleF view, Size size, RectangleF region,
+        CadRenderResult exclude = null, double maxUpscale = double.PositiveInfinity)
     {
         CadRenderResult best = null;
         double score = 0;
-        ConsiderFrame(detailFrame, exclude, view, size, region, ref best, ref score);
+        ConsiderFrame(detailFrame, exclude, view, size, region, ref best, ref score, maxUpscale);
         foreach (var frame in scaleHistory)
-            ConsiderFrame(frame, exclude, view, size, region, ref best, ref score);
-        ConsiderFrame(overviewFrame, exclude, view, size, region, ref best, ref score);
+            ConsiderFrame(frame, exclude, view, size, region, ref best, ref score, maxUpscale);
+        ConsiderFrame(overviewFrame, exclude, view, size, region, ref best, ref score, maxUpscale);
         return best;
     }
 
     private static void ConsiderFrame(CadRenderResult frame, CadRenderResult exclude, RectangleF view,
-        Size size, RectangleF region, ref CadRenderResult best, ref double score)
+        Size size, RectangleF region, ref CadRenderResult best, ref double score,
+        double maxUpscale = double.PositiveInfinity)
     {
-        if (frame == null || ReferenceEquals(frame, exclude))
+        if (ReferenceEquals(frame, exclude) || !AcceptableUpscale(frame, view, maxUpscale))
             return;
         double candidate = FrameScore(frame, view, size, region);
         if (candidate > score)
@@ -394,11 +413,24 @@ internal partial class CADImaging
         return null;
     }
 
-    private void FillRegion(Graphics g, RectangleF view, Size size, RectangleF region, CadRenderResult primary)
+    private void NoteCoarseSkip(CadRenderResult frame, RectangleF view, string role)
+    {
+        profile.Note(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+            "cache.pan_coarse_skipped role={0} seq={1} upscale={2:F3}",
+            role, frame.Request.Sequence, Upscale(frame, view)));
+    }
+
+    private void FillRegion(Graphics g, RectangleF view, Size size, RectangleF region,
+        CadRenderResult primary, double maxUpscale)
     {
         if (region.Width <= 0 || region.Height <= 0)
             return;
         var fill = ChooseFrame(view, size, region, primary);
+        if (fill != null && !AcceptableUpscale(fill, view, maxUpscale))
+        {
+            NoteCoarseSkip(fill, view, "edge");
+            fill = ChooseFrame(view, size, region, primary, maxUpscale);
+        }
         if (fill == null)
             return;
 
@@ -407,7 +439,12 @@ internal partial class CADImaging
         if (overviewFrame != null && !ReferenceEquals(overviewFrame, fill) &&
             !ReferenceEquals(overviewFrame, primary) &&
             !GetCoverage(fill.Bitmap, fill.Request, view, size).Contains(region))
-            DrawTransformedFrame(g, overviewFrame.Bitmap, overviewFrame.Request, view, size, region);
+        {
+            if (AcceptableUpscale(overviewFrame, view, maxUpscale))
+                DrawTransformedFrame(g, overviewFrame.Bitmap, overviewFrame.Request, view, size, region);
+            else
+                NoteCoarseSkip(overviewFrame, view, "overview");
+        }
 
         DrawTransformedFrame(g, fill.Bitmap, fill.Request, view, size, region);
         if (!ReferenceEquals(fill, overviewFrame) && !ReferenceEquals(fill, detailFrame))
@@ -429,8 +466,28 @@ internal partial class CADImaging
         RequestOverview(g, view, size);
 
         var viewport = new RectangleF(0, 0, size.Width, size.Height);
+        bool canHold = presentedFrame != null &&
+            Math.Abs(presentedFrame.HorizontalResolution - g.DpiX) < 0.1f &&
+            Math.Abs(presentedFrame.VerticalResolution - g.DpiY) < 0.1f;
+        bool zoomingIn = canHold &&
+            (view.Width > presentedView.Width * 1.00001 ||
+             view.Height > presentedView.Height * 1.00001);
+        bool zoomingOut = canHold &&
+            (view.Width < presentedView.Width * 0.99999 ||
+             view.Height < presentedView.Height * 0.99999);
+        bool scaleChanged = zoomingIn || zoomingOut;
+
+        // Also limit fallback on subsequent paints after releasing the drag.
+        // Do not alter the V5.7 quality gate for a changed zoom camera.
+        bool limitPanCache = isMouseDown || (canHold && !scaleChanged);
+        double maxUpscale = limitPanCache ? MaxPanUpscale : double.PositiveInfinity;
         var exact = FindExactFrame(g, view, size);
         var primary = exact ?? ChooseFrame(view, size, viewport);
+        if (exact == null && primary != null && !AcceptableUpscale(primary, view, maxUpscale))
+        {
+            NoteCoarseSkip(primary, view, "primary");
+            primary = ChooseFrame(view, size, viewport, maxUpscale: maxUpscale);
+        }
         bool reuseOverscan = CanReuseOverscan(primary, g, view, size);
 
         // A matching native-resolution frame is a valid final image.
@@ -448,7 +505,8 @@ internal partial class CADImaging
         if (reuseOverscan)
             profile.Note("cache.overscan_reuse");
 
-        if (primary == null)
+        if (primary == null && (!limitPanCache ||
+            (detailFrame == null && overviewFrame == null && scaleHistory.Count == 0)))
         {
             if (detailFrame == null && overviewFrame == null && scaleHistory.Count == 0)
             {
@@ -460,16 +518,6 @@ internal partial class CADImaging
         }
 
         var start = Stopwatch.GetTimestamp();
-        bool canHold = presentedFrame != null &&
-            Math.Abs(presentedFrame.HorizontalResolution - g.DpiX) < 0.1f &&
-            Math.Abs(presentedFrame.VerticalResolution - g.DpiY) < 0.1f;
-        bool zoomingIn = canHold &&
-            (view.Width > presentedView.Width * 1.00001 ||
-             view.Height > presentedView.Height * 1.00001);
-        bool zoomingOut = canHold &&
-            (view.Width < presentedView.Width * 0.99999 ||
-             view.Height < presentedView.Height * 0.99999);
-        bool scaleChanged = zoomingIn || zoomingOut;
         string zoomDirection = zoomingIn ? "in" : "out";
 
         // Both directions require sufficiently detailed coverage. Zooming
@@ -495,7 +543,7 @@ internal partial class CADImaging
                 profile.Record("draw.cache_held", start);
                 return;
             }
-            if (quality != null)
+            if (quality != null && AcceptableUpscale(quality, view, maxUpscale))
                 primary = quality;
         }
 
@@ -524,7 +572,7 @@ internal partial class CADImaging
         {
             buffer.PageUnit = GraphicsUnit.Pixel;
             buffer.Clear(cadPictBox.BackColor);
-            ComposeNavigationFrame(buffer, view, size, viewport, exact, primary, start);
+            ComposeNavigationFrame(buffer, view, size, viewport, exact, primary, start, maxUpscale);
         }
         presentedView = view;
         g.DrawImageUnscaled(presentedFrame, 0, 0);
@@ -532,8 +580,18 @@ internal partial class CADImaging
     }
 
     private void ComposeNavigationFrame(Graphics g, RectangleF view, Size size,
-        RectangleF viewport, CadRenderResult exact, CadRenderResult primary, long start)
+        RectangleF viewport, CadRenderResult exact, CadRenderResult primary, long start,
+        double maxUpscale)
     {
+        // The viewport was cleared to the drawing background before composing.
+        // With no suitably detailed coverage, leave it empty until the worker
+        // provides the requested region; never hold mouse-driven panning.
+        if (primary == null)
+        {
+            profile.Note("cache.pan_uncovered");
+            return;
+        }
+
         bool fromHistory = !ReferenceEquals(primary, detailFrame) && !ReferenceEquals(primary, overviewFrame);
         if (fromHistory)
             profile.Note("cache.history_selected seq=" + primary.Request.Sequence);
@@ -550,10 +608,10 @@ internal partial class CADImaging
         if (!coverage.Contains(viewport))
         {
             long fillStart = Stopwatch.GetTimestamp();
-            FillRegion(g, view, size, RectangleF.FromLTRB(0, 0, size.Width, coverage.Top), primary);
-            FillRegion(g, view, size, RectangleF.FromLTRB(0, coverage.Bottom, size.Width, size.Height), primary);
-            FillRegion(g, view, size, RectangleF.FromLTRB(0, coverage.Top, coverage.Left, coverage.Bottom), primary);
-            FillRegion(g, view, size, RectangleF.FromLTRB(coverage.Right, coverage.Top, size.Width, coverage.Bottom), primary);
+            FillRegion(g, view, size, RectangleF.FromLTRB(0, 0, size.Width, coverage.Top), primary, maxUpscale);
+            FillRegion(g, view, size, RectangleF.FromLTRB(0, coverage.Bottom, size.Width, size.Height), primary, maxUpscale);
+            FillRegion(g, view, size, RectangleF.FromLTRB(0, coverage.Top, coverage.Left, coverage.Bottom), primary, maxUpscale);
+            FillRegion(g, view, size, RectangleF.FromLTRB(coverage.Right, coverage.Top, size.Width, coverage.Bottom), primary, maxUpscale);
             profile.Record("draw.cache_fill", fillStart);
         }
 
