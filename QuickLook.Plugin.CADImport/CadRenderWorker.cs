@@ -229,14 +229,14 @@ internal sealed class CadRenderWorker : IDisposable
         Bitmap bitmap = null;
         try
         {
-            bitmap = new Bitmap(request.Size.Width, request.Size.Height, PixelFormat.Format32bppRgb);
+            bitmap = new Bitmap(request.BufferSize.Width, request.BufferSize.Height, PixelFormat.Format32bppRgb);
             bitmap.SetResolution(request.DpiX, request.DpiY);
             using (var graphics = Graphics.FromImage(bitmap))
             {
                 graphics.PageUnit = GraphicsUnit.Pixel;
                 graphics.Clear(background);
                 lock (EngineGate)
-                    image.Draw(graphics, request.View);
+                    image.Draw(graphics, request.RenderView);
             }
             return new CadRenderResult(request, bitmap, Elapsed(start), wait, null);
         }
@@ -261,6 +261,9 @@ internal sealed class CadRenderRequest
     public float DpiX { get; }
     public float DpiY { get; }
     public bool IsOverview { get; }
+    public Point Padding { get; }
+    public Size BufferSize { get; }
+    public RectangleF RenderView { get; }
     public long Created { get; } = Stopwatch.GetTimestamp();
 
     public CadRenderRequest(long sequence, RectangleF view, Size size, float dpiX, float dpiY, bool isOverview = false)
@@ -271,6 +274,19 @@ internal sealed class CadRenderRequest
         DpiX = dpiX;
         DpiY = dpiY;
         IsOverview = isOverview;
+
+        // Increase the surface, not the drawing scale. Coordinates of the
+        // original viewport are translated by the padding in the bitmap.
+        int padX = isOverview ? 0 : size.Width / 4;
+        int padY = isOverview ? 0 : size.Height / 4;
+        if ((long)(size.Width + 2 * padX) * (size.Height + 2 * padY) > 16L * 1024 * 1024)
+        {
+            padX = 0;
+            padY = 0;
+        }
+        Padding = new Point(padX, padY);
+        BufferSize = new Size(size.Width + 2 * padX, size.Height + 2 * padY);
+        RenderView = new RectangleF(view.X + padX, view.Y + padY, view.Width, view.Height);
     }
 
     public bool Matches(RectangleF view, Size size, float dpiX, float dpiY)

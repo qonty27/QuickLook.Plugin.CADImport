@@ -80,10 +80,43 @@ internal partial class CADImaging
 
         if (result.Bitmap != null)
         {
-            navigationFrame?.Dispose();
-            navigationFrame = result.Bitmap;
-            frameRequest = result.Request;
-            renderError = null;
+            var currentView = ImageRectangleF;
+            var size = cadPictBox.ClientSize;
+            var viewport = new RectangleF(0, 0, size.Width, size.Height);
+            var incoming = GetCoverage(result.Bitmap, result.Request, currentView, size);
+            var previous = navigationFrame == null ? RectangleF.Empty :
+                GetCoverage(navigationFrame, frameRequest, currentView, size);
+
+            // A stale frame must not replace a native-scale frame which
+            // already covers the current screen. Never reject the current
+            // requested camera, so the final view can always settle.
+            bool current = result.Request.View == currentView && result.Request.Size == size;
+            bool reject = !current && navigationFrame != null &&
+                SameScale(frameRequest, currentView) && previous.Contains(viewport) &&
+                (!SameScale(result.Request, currentView) || !incoming.Contains(viewport));
+            // If neither frame covers the screen, keep useful overlap rather
+            // than replacing it with a result far outside the current view.
+            if (!current && navigationFrame != null &&
+                Area(incoming) < 0.30 * Area(viewport) && Area(previous) > Area(incoming))
+                reject = true;
+
+            if (reject)
+            {
+                result.Bitmap.Dispose();
+                profile.Note("cache.stale_rejected seq=" + result.Request.Sequence);
+                if (ReferenceEquals(lastRequested, result.Request))
+                    lastRequested = null;
+            }
+            else
+            {
+                navigationFrame?.Dispose();
+                navigationFrame = result.Bitmap;
+                frameRequest = result.Request;
+                renderError = null;
+                profile.Note("cache.detail_captured seq=" + frameRequest.Sequence +
+                    " size=" + navigationFrame.Width + "x" + navigationFrame.Height +
+                    " padding=" + frameRequest.Padding.X + "," + frameRequest.Padding.Y);
+            }
         }
         else
         {
@@ -155,6 +188,35 @@ internal partial class CADImaging
             lastRequested = request;
     }
 
+    private static double Area(RectangleF rectangle)
+    {
+        return (double)rectangle.Width * rectangle.Height;
+    }
+
+    private static bool SameScale(CadRenderRequest request, RectangleF view)
+    {
+        return Math.Abs((double)view.Width / request.View.Width - 1) < 0.00001 &&
+            Math.Abs((double)view.Height / request.View.Height - 1) < 0.00001;
+    }
+
+    private bool CanReuseOverscan(Graphics g, RectangleF view, Size size)
+    {
+        if (navigationFrame == null || !SameScale(frameRequest, view) ||
+            Math.Abs(frameRequest.DpiX - g.DpiX) >= 0.1f ||
+            Math.Abs(frameRequest.DpiY - g.DpiY) >= 0.1f)
+            return false;
+
+        // Start refreshing before the cache reaches its edge, but avoid
+        // requesting a full vector redraw for every small pan.
+        double x = view.X - frameRequest.RenderView.X;
+        double y = view.Y - frameRequest.RenderView.Y;
+        double marginX = frameRequest.Padding.X / 2.0;
+        double marginY = frameRequest.Padding.Y / 2.0;
+        return x <= -marginX && y <= -marginY &&
+            x + navigationFrame.Width >= size.Width + marginX &&
+            y + navigationFrame.Height >= size.Height + marginY;
+    }
+
     private void DrawNavigationFrame(Graphics g, RectangleF view)
     {
         var size = cadPictBox.ClientSize;
@@ -169,12 +231,20 @@ internal partial class CADImaging
 
         RequestOverview(g, view, size);
 
-        if (lastRequested == null || !lastRequested.Matches(view, size, g.DpiX, g.DpiY))
+        bool reuseOverscan = CanReuseOverscan(g, view, size);
+        bool exactOverview = overviewFrame != null &&
+            overviewFrame.Request.Matches(view, size, g.DpiX, g.DpiY);
+
+        if (!reuseOverscan && !exactOverview &&
+            (lastRequested == null || !lastRequested.Matches(view, size, g.DpiX, g.DpiY)))
         {
             lastRequested = new CadRenderRequest(++nextSequence, view, size, g.DpiX, g.DpiY);
             renderWorker.Request(lastRequested);
             profile.Note("async.request seq=" + lastRequested.Sequence);
         }
+
+        if (reuseOverscan)
+            profile.Note("cache.overscan_reuse");
 
         if (navigationFrame == null && overviewFrame == null)
         {
@@ -187,13 +257,13 @@ internal partial class CADImaging
         var start = Stopwatch.GetTimestamp();
         if (navigationFrame != null && frameRequest.Matches(view, size, g.DpiX, g.DpiY))
         {
-            g.DrawImageUnscaled(navigationFrame, 0, 0);
+            g.DrawImageUnscaled(navigationFrame, -frameRequest.Padding.X, -frameRequest.Padding.Y);
             profile.Record("draw.cache_exact", start);
             return;
         }
 
         // An exact overview is particularly useful on a zoom reset.
-        if (overviewFrame != null && overviewFrame.Request.Matches(view, size, g.DpiX, g.DpiY))
+        if (exactOverview)
         {
             g.DrawImageUnscaled(overviewFrame.Bitmap, 0, 0);
             profile.Record("draw.cache_overview_exact", start);
@@ -209,7 +279,21 @@ internal partial class CADImaging
         if (overviewFrame != null && !coverage.Contains(viewport))
         {
             long fillStart = Stopwatch.GetTimestamp();
-            DrawTransformedFrame(g, overviewFrame.Bitmap, overviewFrame.Request, view, size);
+            // The overview is opaque; restrict resampling to the uncovered
+            // strips instead of scaling a full screen and painting over it.
+            if (coverage.IsEmpty)
+                DrawTransformedFrame(g, overviewFrame.Bitmap, overviewFrame.Request, view, size);
+            else
+            {
+                DrawTransformedFrame(g, overviewFrame.Bitmap, overviewFrame.Request, view, size,
+                    RectangleF.FromLTRB(0, 0, size.Width, coverage.Top));
+                DrawTransformedFrame(g, overviewFrame.Bitmap, overviewFrame.Request, view, size,
+                    RectangleF.FromLTRB(0, coverage.Bottom, size.Width, size.Height));
+                DrawTransformedFrame(g, overviewFrame.Bitmap, overviewFrame.Request, view, size,
+                    RectangleF.FromLTRB(0, coverage.Top, coverage.Left, coverage.Bottom));
+                DrawTransformedFrame(g, overviewFrame.Bitmap, overviewFrame.Request, view, size,
+                    RectangleF.FromLTRB(coverage.Right, coverage.Top, size.Width, coverage.Bottom));
+            }
             profile.Record("draw.cache_fill", fillStart);
         }
 
@@ -221,7 +305,7 @@ internal partial class CADImaging
 
     private static RectangleF GetCoverage(Bitmap bitmap, CadRenderRequest request, RectangleF view, Size viewport)
     {
-        var old = request.View;
+        var old = request.RenderView;
         double sx = (double)view.Width / old.Width;
         double sy = (double)view.Height / old.Height;
         double tx = view.X - old.X * sx;
@@ -242,12 +326,14 @@ internal partial class CADImaging
     }
 
     private static void DrawTransformedFrame(Graphics g, Bitmap bitmap, CadRenderRequest request,
-        RectangleF view, Size viewport)
+        RectangleF view, Size viewport, RectangleF? clip = null)
     {
         var destination = GetCoverage(bitmap, request, view, viewport);
-        if (destination.IsEmpty)
+        if (clip.HasValue)
+            destination = RectangleF.Intersect(destination, clip.Value);
+        if (destination.Width <= 0 || destination.Height <= 0)
             return;
-        var old = request.View;
+        var old = request.RenderView;
         double sx = (double)view.Width / old.Width;
         double sy = (double)view.Height / old.Height;
         double tx = view.X - old.X * sx;
@@ -256,7 +342,21 @@ internal partial class CADImaging
         if (Math.Abs(sx - 1) < 0.00001 && Math.Abs(sy - 1) < 0.00001 &&
             Math.Abs(tx - Math.Round(tx)) < 0.001 && Math.Abs(ty - Math.Round(ty)) < 0.001)
         {
-            g.DrawImageUnscaled(bitmap, (int)Math.Round(tx), (int)Math.Round(ty));
+            if (clip.HasValue)
+            {
+                var clipState = g.Save();
+                try
+                {
+                    g.SetClip(destination, CombineMode.Intersect);
+                    g.DrawImageUnscaled(bitmap, (int)Math.Round(tx), (int)Math.Round(ty));
+                }
+                finally
+                {
+                    g.Restore(clipState);
+                }
+            }
+            else
+                g.DrawImageUnscaled(bitmap, (int)Math.Round(tx), (int)Math.Round(ty));
             return;
         }
 
