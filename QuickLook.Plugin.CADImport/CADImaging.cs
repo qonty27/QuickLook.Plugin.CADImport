@@ -184,6 +184,7 @@ internal partial class CADImaging : IDisposable
             position.Y -= currentYClickPosition - e.Y;
             currentXClickPosition = e.X;
             currentYClickPosition = e.Y;
+            RequestNavigationRefresh();
             cadPictBox.Invalidate();
             SetPictureBoxPosition(position);
         }

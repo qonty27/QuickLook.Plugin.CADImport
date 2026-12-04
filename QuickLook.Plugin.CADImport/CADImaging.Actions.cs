@@ -51,6 +51,7 @@ internal partial class CADImaging
         navigationRefreshTimer.Stop();
         ClearNavigationFrame();
         navigationCacheDisabled = false;
+        overscanDisabled = false;
         if (fileName != null)
         {
             if (cadImage != null)

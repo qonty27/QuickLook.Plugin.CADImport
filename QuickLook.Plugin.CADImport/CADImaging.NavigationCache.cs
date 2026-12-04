@@ -26,12 +26,17 @@ namespace QuickLook.Plugin.CADImport;
 
 internal partial class CADImaging
 {
-    // One viewport-sized image. No CAD geometry is accessed on a background thread.
+    // Overscan cache; all engine calls remain on the UI thread.
     private const long MaxNavigationCachePixels = 16L * 1024 * 1024;
     private readonly Timer navigationRefreshTimer = new Timer { Interval = 180 };
     private Bitmap navigationFrame;
     private RectangleF navigationFrameView;
     private bool navigationCacheDisabled;
+    private bool overscanDisabled;
+    private bool navigationRefreshPending;
+    private Size navigationViewport;
+    private Point navigationPadding;
+    private long lastCacheRefresh;
 
     private void RequestNavigationRefresh()
     {
@@ -45,14 +50,15 @@ internal partial class CADImaging
     private void OnNavigationRefresh(object sender, EventArgs e)
     {
         navigationRefreshTimer.Stop();
-        if (!isMouseDown)
-            cadPictBox?.Invalidate();
+        navigationRefreshPending = true;
+        cadPictBox?.Invalidate();
     }
 
     private void ClearNavigationFrame()
     {
         navigationFrame?.Dispose();
         navigationFrame = null;
+        navigationRefreshPending = false;
     }
 
     private void DrawNavigationFrame(Graphics g, RectangleF view)
@@ -75,19 +81,20 @@ internal partial class CADImaging
             if (navigationFrame != null)
             {
                 bool exact = navigationFrameView == view &&
-                    navigationFrame.Size == size &&
+                    navigationViewport == size &&
                     Math.Abs(navigationFrame.HorizontalResolution - g.DpiX) < 0.1f &&
                     Math.Abs(navigationFrame.VerticalResolution - g.DpiY) < 0.1f;
 
                 if (exact)
                 {
                     var start = Stopwatch.GetTimestamp();
-                    g.DrawImageUnscaled(navigationFrame, 0, 0);
+                    navigationRefreshPending = false;
+                    g.DrawImageUnscaled(navigationFrame, -navigationPadding.X, -navigationPadding.Y);
                     profile.Record("draw.cache_exact", start);
                     return;
                 }
 
-                if (isMouseDown || navigationRefreshTimer.Enabled)
+                if (!navigationRefreshPending && (isMouseDown || navigationRefreshTimer.Enabled))
                 {
                     var start = Stopwatch.GetTimestamp();
                     if (TryDrawTransformedFrame(g, view, size))
@@ -98,30 +105,43 @@ internal partial class CADImaging
                 }
             }
 
-            // Generate a new high-quality image using the same engine, rectangle,
-            // background and control as the original paint path.
             var fullStart = Stopwatch.GetTimestamp();
-            Bitmap next = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppRgb);
+            // A 2x bitmap gives half a viewport of margin in each direction.
+            // Bound memory independently of the drawing extents and current zoom.
+            var padding = !overscanDisabled && 4L * size.Width * size.Height <= MaxNavigationCachePixels
+                ? new Point(size.Width / 2, size.Height / 2)
+                : Point.Empty;
+
+            Bitmap next;
             try
             {
-                next.SetResolution(g.DpiX, g.DpiY);
-                using (Graphics buffer = Graphics.FromImage(next))
-                {
-                    buffer.PageUnit = GraphicsUnit.Pixel;
-                    buffer.Clear(cadPictBox.BackColor);
-                    DrawEngine(buffer, view);
-                }
+                next = RenderCacheBitmap(g, view, size, padding);
+            }
+            catch (Exception ex) when (padding != Point.Empty)
+            {
+                profile.Note("cache.overscan_disabled " + ex.GetType().Name);
+                overscanDisabled = true;
+                padding = Point.Empty;
+                next = RenderCacheBitmap(g, view, size, padding);
+            }
 
-                g.DrawImageUnscaled(next, 0, 0);
+            try
+            {
+                g.DrawImageUnscaled(next, -padding.X, -padding.Y);
                 ClearNavigationFrame();
                 navigationFrame = next;
                 navigationFrameView = view;
+                navigationViewport = size;
+                navigationPadding = padding;
+                lastCacheRefresh = Stopwatch.GetTimestamp();
                 next = null;
             }
             finally
             {
                 next?.Dispose();
             }
+            profile.Note("cache.size width=" + navigationFrame.Width + " height=" + navigationFrame.Height +
+                " pad_x=" + padding.X + " pad_y=" + padding.Y);
             profile.Record("draw.cache_refresh", fullStart);
         }
         catch (Exception ex)
@@ -136,12 +156,38 @@ internal partial class CADImaging
         }
     }
 
-    private void DrawEngine(Graphics graphics, RectangleF view)
+    private Bitmap RenderCacheBitmap(Graphics screen, RectangleF view, Size size, Point padding)
+    {
+        var bitmap = new Bitmap(size.Width + 2 * padding.X, size.Height + 2 * padding.Y, PixelFormat.Format32bppRgb);
+        try
+        {
+            bitmap.SetResolution(screen.DpiX, screen.DpiY);
+            using (Graphics buffer = Graphics.FromImage(bitmap))
+            {
+                buffer.PageUnit = GraphicsUnit.Pixel;
+                buffer.Clear(cadPictBox.BackColor);
+                var shifted = view;
+                shifted.Offset(padding.X, padding.Y);
+                DrawEngine(buffer, shifted, padding != Point.Empty);
+            }
+            return bitmap;
+        }
+        catch
+        {
+            bitmap.Dispose();
+            throw;
+        }
+    }
+
+    private void DrawEngine(Graphics graphics, RectangleF view, bool overscan = false)
     {
         var drawStart = Stopwatch.GetTimestamp();
         try
         {
-            cadImage.Draw(graphics, view, cadPictBox);
+            if (overscan)
+                cadImage.Draw(graphics, view);
+            else
+                cadImage.Draw(graphics, view, cadPictBox);
         }
         finally
         {
@@ -153,8 +199,8 @@ internal partial class CADImaging
     {
         double sx = (double)view.Width / navigationFrameView.Width;
         double sy = (double)view.Height / navigationFrameView.Height;
-        double tx = view.X - navigationFrameView.X * sx;
-        double ty = view.Y - navigationFrameView.Y * sy;
+        double tx = view.X - (navigationFrameView.X + navigationPadding.X) * sx;
+        double ty = view.Y - (navigationFrameView.Y + navigationPadding.Y) * sy;
         if (sx <= 0 || sy <= 0 ||
             double.IsNaN(sx) || double.IsNaN(sy) ||
             double.IsInfinity(sx) || double.IsInfinity(sy) ||
@@ -168,6 +214,16 @@ internal partial class CADImaging
         double top = Math.Max(0, ty);
         double right = Math.Min(viewport.Width, tx + navigationFrame.Width * sx);
         double bottom = Math.Min(viewport.Height, ty + navigationFrame.Height * sy);
+
+        // Recenter only after substantial loss of coverage during a long drag.
+        // Throttle synchronous engine calls so small moves stay responsive.
+        double covered = Math.Max(0, right - left) * Math.Max(0, bottom - top);
+        double sinceRefresh = (Stopwatch.GetTimestamp() - lastCacheRefresh) * 1000.0 / Stopwatch.Frequency;
+        if (isMouseDown && covered < 0.75 * viewport.Width * viewport.Height && sinceRefresh >= 750)
+        {
+            profile.Note("cache.edge_refresh");
+            return false;
+        }
 
         using (var background = new SolidBrush(cadPictBox.BackColor))
             g.FillRectangle(background, 0, 0, viewport.Width, viewport.Height);
