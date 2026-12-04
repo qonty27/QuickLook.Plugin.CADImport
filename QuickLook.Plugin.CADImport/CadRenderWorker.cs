@@ -125,7 +125,7 @@ internal sealed class CadRenderWorker : IDisposable
                 image.BackgroundColor = background;
                 image.DrawMode = CADDrawMode.Normal;
                 image.TextVisible = true;
-                image.LastLoadedFilePath = path;
+                CADImage.LastLoadedFilePath = path;
                 Width = image.AbsWidth;
                 Height = image.AbsHeight;
                 IsRaster = image is CADRasterImage;
