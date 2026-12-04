@@ -466,10 +466,22 @@ internal partial class CADImaging
         bool zoomingIn = canHold &&
             (view.Width > presentedView.Width * 1.00001 ||
              view.Height > presentedView.Height * 1.00001);
-        if (zoomingIn && exact == null)
+        bool zoomingOut = canHold &&
+            (view.Width < presentedView.Width * 0.99999 ||
+             view.Height < presentedView.Height * 0.99999);
+        bool scaleChanged = zoomingIn || zoomingOut;
+        string zoomDirection = zoomingIn ? "in" : "out";
+
+        // Both directions require sufficiently detailed coverage. Zooming
+        // out can expose strips backed only by a much coarser overview.
+        // Never hold a drag: pan remains responsive even if a zoom is pending.
+        // Re-select quality on an unchanged camera too, so another Paint
+        // cannot immediately undo a successful quality-gated presentation.
+        if (!isMouseDown && exact == null &&
+            (scaleChanged || (canHold && presentedView == view)))
         {
             var quality = ChooseQualityFrame(g, view, size);
-            if (quality == null && renderError == null)
+            if (scaleChanged && quality == null && renderError == null)
             {
                 // Repaint the old, already composed image, not a resampled
                 // version at the new camera. Keep requesting the target above.
@@ -477,7 +489,8 @@ internal partial class CADImaging
                 if (!zoomHeld)
                 {
                     zoomHeld = true;
-                    profile.Note("cache.zoom_hold target " + DescribeView(view));
+                    profile.Note("cache.zoom_hold target " + DescribeView(view) +
+                        " direction=" + zoomDirection);
                 }
                 profile.Record("draw.cache_held", start);
                 return;
@@ -489,6 +502,8 @@ internal partial class CADImaging
         if (zoomHeld)
         {
             profile.Note("cache.zoom_release " + DescribeView(view) +
+                " direction=" + (scaleChanged ? zoomDirection : "same") +
+                " reason=" + (isMouseDown ? "pan" : renderError != null ? "render_error" : "camera_ready") +
                 " error=" + (renderError ?? "none"));
             zoomHeld = false;
         }
