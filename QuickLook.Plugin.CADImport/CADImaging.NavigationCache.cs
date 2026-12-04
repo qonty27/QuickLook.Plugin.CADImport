@@ -39,11 +39,42 @@ internal partial class CADImaging
     private string renderError;
     private CadRenderResult overviewFrame;
     private bool overviewRequested;
+    private const double NavigationFrameIntervalMs = 1000.0 / 30;
+    private long lastPaintStart;
+    private long lastWheelInput;
+    private bool navigationPaintPending;
+
+    private static double Since(long timestamp)
+    {
+        return (Stopwatch.GetTimestamp() - timestamp) * 1000.0 / Stopwatch.Frequency;
+    }
+
+    private void RequestNavigationPaint()
+    {
+        if (cadPictBox == null)
+            return;
+        // Coalesce only mouse-driven invalidations. Never skip Paint itself:
+        // Windows may need the image after resize, expose or a render result.
+        if (lastPaintStart == 0 || Since(lastPaintStart) >= NavigationFrameIntervalMs)
+        {
+            navigationPaintPending = false;
+            cadPictBox.Invalidate();
+        }
+        else
+            navigationPaintPending = true;
+    }
 
     private void OnRenderPoll(object sender, EventArgs e)
     {
         if (renderWorker == null || cadPictBox == null)
             return;
+
+        if (navigationPaintPending &&
+            (lastPaintStart == 0 || Since(lastPaintStart) >= NavigationFrameIntervalMs))
+        {
+            navigationPaintPending = false;
+            cadPictBox.Invalidate();
+        }
 
         // Overview has its own one-shot result slot, so a newer detail
         // result cannot evict it before the UI receives it.
@@ -116,6 +147,9 @@ internal partial class CADImaging
         overviewFrame = null;
         overviewRequested = false;
         lastRequested = null;
+        lastPaintStart = 0;
+        lastWheelInput = 0;
+        navigationPaintPending = false;
     }
 
     private void RememberFrame(CadRenderResult frame)
@@ -350,9 +384,11 @@ internal partial class CADImaging
         if (exact == null && !reuseOverscan &&
             (lastRequested == null || !lastRequested.Matches(view, size, g.DpiX, g.DpiY)))
         {
-            lastRequested = new CadRenderRequest(++nextSequence, view, size, g.DpiX, g.DpiY);
+            int coalesceMs = lastWheelInput != 0 && Since(lastWheelInput) < 120 ? 45 : 0;
+            lastRequested = new CadRenderRequest(++nextSequence, view, size, g.DpiX, g.DpiY,
+                coalesceMs: coalesceMs);
             renderWorker.Request(lastRequested);
-            profile.Note("async.request seq=" + lastRequested.Sequence);
+            profile.Note("async.request seq=" + lastRequested.Sequence + " coalesce_ms=" + coalesceMs);
         }
 
         if (reuseOverscan)
@@ -419,7 +455,7 @@ internal partial class CADImaging
             : RectangleF.Empty;
     }
 
-    private static void DrawTransformedFrame(Graphics g, Bitmap bitmap, CadRenderRequest request,
+    private void DrawTransformedFrame(Graphics g, Bitmap bitmap, CadRenderRequest request,
         RectangleF view, Size viewport, RectangleF? clip = null)
     {
         var destination = GetCoverage(bitmap, request, view, viewport);
@@ -433,8 +469,9 @@ internal partial class CADImaging
         double tx = view.X - old.X * sx;
         double ty = view.Y - old.Y * sy;
 
-        if (Math.Abs(sx - 1) < 0.00001 && Math.Abs(sy - 1) < 0.00001 &&
-            Math.Abs(tx - Math.Round(tx)) < 0.001 && Math.Abs(ty - Math.Round(ty)) < 0.001)
+        // A fractional screen translation need not resample every pixel.
+        // Round only at native scale (at most half a pixel of displacement).
+        if (Math.Abs(sx - 1) < 0.00001 && Math.Abs(sy - 1) < 0.00001)
         {
             if (clip.HasValue)
             {
@@ -460,8 +497,15 @@ internal partial class CADImaging
         var state = g.Save();
         try
         {
-            g.InterpolationMode = InterpolationMode.Bilinear;
+            // Preserve edge contrast during enlargement; reducing an image
+            // still uses interpolation to avoid dropping fine strokes.
+            bool magnifying = Math.Max(sx, sy) > 1.10 && Math.Min(sx, sy) >= 1;
+            g.InterpolationMode = magnifying
+                ? InterpolationMode.NearestNeighbor
+                : InterpolationMode.Bilinear;
             g.PixelOffsetMode = PixelOffsetMode.Half;
+            if (magnifying)
+                profile.Note("cache.interpolate_nearest");
             g.DrawImage(bitmap, destination, source, GraphicsUnit.Pixel);
         }
         finally

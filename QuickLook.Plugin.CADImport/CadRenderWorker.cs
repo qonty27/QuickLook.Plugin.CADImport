@@ -38,6 +38,7 @@ internal sealed class CadRenderWorker : IDisposable
     private bool stopped;
     private Exception loadError;
     private CadRenderRequest pending;
+    private long pendingSince;
     private CadRenderResult completed;
     private CadRenderRequest pendingOverview;
     private CadRenderResult completedOverview;
@@ -77,7 +78,11 @@ internal sealed class CadRenderWorker : IDisposable
             if (request.IsOverview)
                 pendingOverview = request;
             else
+            {
+                if (pending == null)
+                    pendingSince = Stopwatch.GetTimestamp();
                 pending = request;
+            }
             Monitor.PulseAll(gate);
         }
     }
@@ -172,6 +177,16 @@ internal sealed class CadRenderWorker : IDisposable
                     }
                     else
                     {
+                        // Give a rapid sequence of wheel requests time to
+                        // coalesce, but never postpone a queued render forever.
+                        double delay = Math.Min(pending.CoalesceMs - Elapsed(pending.Created),
+                            120 - Elapsed(pendingSince));
+                        if (delay > 0)
+                        {
+                            Monitor.Wait(gate, Math.Max(1, (int)Math.Ceiling(delay)));
+                            continue;
+                        }
+
                         request = pending;
                         pending = null;
                     }
@@ -261,12 +276,14 @@ internal sealed class CadRenderRequest
     public float DpiX { get; }
     public float DpiY { get; }
     public bool IsOverview { get; }
+    public int CoalesceMs { get; }
     public Point Padding { get; }
     public Size BufferSize { get; }
     public RectangleF RenderView { get; }
     public long Created { get; } = Stopwatch.GetTimestamp();
 
-    public CadRenderRequest(long sequence, RectangleF view, Size size, float dpiX, float dpiY, bool isOverview = false)
+    public CadRenderRequest(long sequence, RectangleF view, Size size, float dpiX, float dpiY,
+        bool isOverview = false, int coalesceMs = 0)
     {
         Sequence = sequence;
         View = view;
@@ -274,6 +291,7 @@ internal sealed class CadRenderRequest
         DpiX = dpiX;
         DpiY = dpiY;
         IsOverview = isOverview;
+        CoalesceMs = coalesceMs;
 
         // Increase the surface, not the drawing scale. Coordinates of the
         // original viewport are translated by the padding in the bitmap.
