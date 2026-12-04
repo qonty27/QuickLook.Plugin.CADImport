@@ -48,6 +48,9 @@ internal partial class CADImaging
     {
         var loadStart = Stopwatch.GetTimestamp();
         profile.BeginLoad(fileName);
+        navigationRefreshTimer.Stop();
+        ClearNavigationFrame();
+        navigationCacheDisabled = false;
         if (fileName != null)
         {
             if (cadImage != null)
@@ -87,6 +90,8 @@ internal partial class CADImaging
 
     public void ResetScaling()
     {
+        navigationRefreshTimer.Stop();
+        ClearNavigationFrame();
         imageScale = 1f;
         imageScalePrev = 1f;
         LeftImagePosition = (cadPictBox.ClientRectangle.Width - visibleArea.Width) / 2f;
@@ -117,6 +122,7 @@ internal partial class CADImaging
 
     public void SetWhiteRender()
     {
+        ClearNavigationFrame();
         cadPictBox.BackColor = Color.White;
 
         if (cadImage != null)
@@ -133,6 +139,7 @@ internal partial class CADImaging
 
     public void SetBlackRender()
     {
+        ClearNavigationFrame();
         cadPictBox.BackColor = Color.Black;
 
         if (cadImage != null)
@@ -149,6 +156,7 @@ internal partial class CADImaging
 
     public void SetNormalColor()
     {
+        ClearNavigationFrame();
         if (cadImage == null)
         {
             return;
@@ -160,6 +168,7 @@ internal partial class CADImaging
 
     public void SetBlackColor()
     {
+        ClearNavigationFrame();
         if (cadImage == null)
         {
             return;
@@ -171,6 +180,7 @@ internal partial class CADImaging
 
     public bool SetTextVisble(bool isTextVisible)
     {
+        ClearNavigationFrame();
         textVisible = isTextVisible;
         cadImage.TextVisible = isTextVisible;
         cadPictBox.Invalidate();
@@ -179,6 +189,7 @@ internal partial class CADImaging
 
     public bool InvertTextVisble()
     {
+        ClearNavigationFrame();
         textVisible = !textVisible;
         cadImage.TextVisible = textVisible;
         cadPictBox.Invalidate();

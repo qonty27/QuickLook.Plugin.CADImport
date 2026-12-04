@@ -59,6 +59,7 @@ internal partial class CADImaging : IDisposable
             MultySelect = false,
         };
 
+        navigationRefreshTimer.Tick += OnNavigationRefresh;
         cadPictBox.Paint += OnCADPictBoxPaint;
         cadPictBox.MouseWheel += OnCADPictBoxMouseWheel;
         cadPictBox.ScrollEvent += OnCADPictBoxScroll;
@@ -84,6 +85,9 @@ internal partial class CADImaging : IDisposable
 
     public void Dispose()
     {
+        navigationRefreshTimer.Stop();
+        navigationRefreshTimer.Dispose();
+        ClearNavigationFrame();
         profile.Flush();
         cadPictBox = null;
         cadImage?.Dispose();
@@ -93,6 +97,7 @@ internal partial class CADImaging : IDisposable
     private void OnCADPictBoxMouseWheel(object sender, MouseEventArgs e)
     {
         profile.Navigation("wheel");
+        RequestNavigationRefresh();
         if (e.Delta < 0)
         {
             Zoom(0.7f);
@@ -153,6 +158,7 @@ internal partial class CADImaging : IDisposable
         isMouseDown = false;
         panDragButton = MouseButtons.None;
         cadPictBox.Cursor = Cursors.Default;
+        RequestNavigationRefresh();
         cadPictBox.Invalidate();
     }
 
@@ -235,15 +241,7 @@ internal partial class CADImaging : IDisposable
             SetPictureBoxPosition(position);
             profile.Record("draw.setup", setupStart);
 
-            var drawStart = Stopwatch.GetTimestamp();
-            try
-            {
-                cadImage.Draw(g, tmp, cadPictBox);
-            }
-            finally
-            {
-                profile.Record("draw.engine", drawStart);
-            }
+            DrawNavigationFrame(g, tmp);
         }
         catch (Exception ex)
         {
@@ -406,6 +404,7 @@ internal partial class CADImaging : IDisposable
 
     public void Invalidate()
     {
+        ClearNavigationFrame();
         cadPictBox?.Invalidate();
     }
 }
