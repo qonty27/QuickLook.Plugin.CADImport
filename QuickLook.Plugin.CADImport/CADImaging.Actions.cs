@@ -64,6 +64,7 @@ internal partial class CADImaging
 
     public void ResetScaling()
     {
+        ClearPresentedFrame();
         imageScale = 1f;
         imageScalePrev = 1f;
         LeftImagePosition = (cadPictBox.ClientRectangle.Width - visibleArea.Width) / 2f;

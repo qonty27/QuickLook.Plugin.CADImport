@@ -267,6 +267,7 @@ internal partial class CADImaging : IDisposable
         if (cadPictBox.ClientRectangle.Height == 0 || drawingHeight == 0)
             return;
 
+        ClearPresentedFrame();
         float wh = (float)(drawingWidth / drawingHeight);
         float new_wh = (float)cadPictBox.ClientRectangle.Width / cadPictBox.ClientRectangle.Height;
 

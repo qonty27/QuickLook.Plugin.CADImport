@@ -44,6 +44,21 @@ internal partial class CADImaging
     private long lastWheelInput;
     private bool navigationPaintPending;
 
+    // Keep the last actually presented camera separate from the requested
+    // camera. Only the latter is sent to the CAD worker.
+    private const double MaxZoomUpscale = 1.5;
+    private Bitmap presentedFrame;
+    private RectangleF presentedView;
+    private bool zoomHeld;
+
+    private void ClearPresentedFrame()
+    {
+        presentedFrame?.Dispose();
+        presentedFrame = null;
+        presentedView = RectangleF.Empty;
+        zoomHeld = false;
+    }
+
     private static double Since(long timestamp)
     {
         return (Stopwatch.GetTimestamp() - timestamp) * 1000.0 / Stopwatch.Frequency;
@@ -138,6 +153,7 @@ internal partial class CADImaging
 
     private void ClearNavigationFrames()
     {
+        ClearPresentedFrame();
         detailFrame?.Bitmap?.Dispose();
         detailFrame = null;
         foreach (var frame in scaleHistory)
@@ -328,6 +344,44 @@ internal partial class CADImaging
         }
     }
 
+    private CadRenderResult ChooseQualityFrame(Graphics g, RectangleF view, Size size)
+    {
+        // Blank margins outside drawing extents do not require detail.
+        var visibleDrawing = RectangleF.Intersect(view,
+            new RectangleF(0, 0, size.Width, size.Height));
+        if (visibleDrawing.Width <= 0 || visibleDrawing.Height <= 0)
+            return ChooseFrame(view, size, new RectangleF(0, 0, size.Width, size.Height));
+
+        CadRenderResult best = null;
+        double score = 0;
+        void Consider(CadRenderResult candidate)
+        {
+            if (candidate == null ||
+                Math.Abs(candidate.Request.DpiX - g.DpiX) >= 0.1f ||
+                Math.Abs(candidate.Request.DpiY - g.DpiY) >= 0.1f)
+                return;
+            double sx = (double)view.Width / candidate.Request.RenderView.Width;
+            double sy = (double)view.Height / candidate.Request.RenderView.Height;
+            if (Math.Max(sx, sy) > MaxZoomUpscale)
+                return;
+
+            var covered = GetCoverage(candidate.Bitmap, candidate.Request, view, size);
+            // Allow rounding noise at the raster boundary only.
+            if (covered.Left > visibleDrawing.Left + 0.5f ||
+                covered.Top > visibleDrawing.Top + 0.5f ||
+                covered.Right < visibleDrawing.Right - 0.5f ||
+                covered.Bottom < visibleDrawing.Bottom - 0.5f)
+                return;
+            ConsiderFrame(candidate, null, view, size, visibleDrawing, ref best, ref score);
+        }
+
+        Consider(detailFrame);
+        foreach (var frame in scaleHistory)
+            Consider(frame);
+        Consider(overviewFrame);
+        return best;
+    }
+
     private CadRenderResult FindExactFrame(Graphics g, RectangleF view, Size size)
     {
         if (detailFrame != null && detailFrame.Request.Matches(view, size, g.DpiX, g.DpiY))
@@ -406,6 +460,65 @@ internal partial class CADImaging
         }
 
         var start = Stopwatch.GetTimestamp();
+        bool canHold = presentedFrame != null &&
+            Math.Abs(presentedFrame.HorizontalResolution - g.DpiX) < 0.1f &&
+            Math.Abs(presentedFrame.VerticalResolution - g.DpiY) < 0.1f;
+        bool zoomingIn = canHold &&
+            (view.Width > presentedView.Width * 1.00001 ||
+             view.Height > presentedView.Height * 1.00001);
+        if (zoomingIn && exact == null)
+        {
+            var quality = ChooseQualityFrame(g, view, size);
+            if (quality == null && renderError == null)
+            {
+                // Repaint the old, already composed image, not a resampled
+                // version at the new camera. Keep requesting the target above.
+                g.DrawImageUnscaled(presentedFrame, 0, 0);
+                if (!zoomHeld)
+                {
+                    zoomHeld = true;
+                    profile.Note("cache.zoom_hold target " + DescribeView(view));
+                }
+                profile.Record("draw.cache_held", start);
+                return;
+            }
+            if (quality != null)
+                primary = quality;
+        }
+
+        if (zoomHeld)
+        {
+            profile.Note("cache.zoom_release " + DescribeView(view) +
+                " error=" + (renderError ?? "none"));
+            zoomHeld = false;
+        }
+
+        // Save exactly what is being shown, including all historical strips.
+        // This is a separate viewport-sized buffer, not an engine render.
+        // A scrollbar-induced size change may crop the held frame by a few
+        // pixels; recreate the snapshot only when presenting a new camera.
+        if (presentedFrame == null || presentedFrame.Size != size || !canHold)
+        {
+            ClearPresentedFrame();
+            presentedFrame = new Bitmap(size.Width, size.Height,
+                System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+            presentedFrame.SetResolution(g.DpiX, g.DpiY);
+        }
+
+        using (var buffer = Graphics.FromImage(presentedFrame))
+        {
+            buffer.PageUnit = GraphicsUnit.Pixel;
+            buffer.Clear(cadPictBox.BackColor);
+            ComposeNavigationFrame(buffer, view, size, viewport, exact, primary, start);
+        }
+        presentedView = view;
+        g.DrawImageUnscaled(presentedFrame, 0, 0);
+        profile.Record("draw.cache_present", start);
+    }
+
+    private void ComposeNavigationFrame(Graphics g, RectangleF view, Size size,
+        RectangleF viewport, CadRenderResult exact, CadRenderResult primary, long start)
+    {
         bool fromHistory = !ReferenceEquals(primary, detailFrame) && !ReferenceEquals(primary, overviewFrame);
         if (fromHistory)
             profile.Note("cache.history_selected seq=" + primary.Request.Sequence);
