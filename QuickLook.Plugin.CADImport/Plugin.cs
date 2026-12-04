@@ -24,7 +24,7 @@ using System.Windows;
 
 namespace QuickLook.Plugin.CADImport;
 
-public class Plugin : IViewer
+public partial class Plugin : IViewer
 {
     private static readonly string[] _extensions =
     [

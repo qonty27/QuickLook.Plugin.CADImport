@@ -17,7 +17,21 @@ The following file extensions are treated as CAD files.
 
 1. Scroll mouse wheel to zoom in/out.
 2. Double left click to reset the scaling.
-3. Right press and drag to pan the view.
+3. Press and drag the middle mouse button to pan the view (default).
+4. In the QuickLook title-bar three-dot menu, select **Pan: Left/Middle/Right mouse button** to change the pan button. The selected button is marked and the preference is saved.
+
+The title-bar menu requires a menu-enabled build and a compatible QuickLook host (verified against the QuickLook 4.6.0 source API). In legacy builds without the menu, the same preference can be changed while QuickLook is closed by editing `<PanButton>Middle</PanButton>` inside `<Settings>` in `QuickLook.Plugin.CADImport.config` in QuickLook's user-data directory. Valid values are `Left`, `Middle` and `Right`.
+
+## Building with the title-bar menu
+
+The pinned QuickLook.Common submodule does not expose `IMoreMenu`. To compile the native menu against QuickLook 4.6.0, use its installed or extracted `QuickLook.Common.dll` instead. In a Windows Developer PowerShell, from the repository root, generate the existing version/metadata files and build the plugin project:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\Scripts\update-version.ps1
+msbuild .\QuickLook.Plugin.CADImport\QuickLook.Plugin.CADImport.csproj /restore /p:Configuration=Release "/p:QuickLookCommonPath=C:\path\to\QuickLook\QuickLook.Common.dll"
+```
+
+Use a DLL from a compatible QuickLook installation and do not distribute it with the plugin. Omitting `QuickLookCommonPath` retains the original submodule-based build without the title-bar menu.
 
 ## Licenses
 

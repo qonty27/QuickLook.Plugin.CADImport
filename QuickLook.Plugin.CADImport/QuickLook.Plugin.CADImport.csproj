@@ -51,7 +51,20 @@
         </PackageReference>
     </ItemGroup>
 
-    <ItemGroup>
+    <!-- The archived submodule predates the title-bar menu API. For menu-enabled
+         builds, reference QuickLook.Common.dll from a supported QuickLook installation. -->
+    <PropertyGroup Condition="'$(QuickLookCommonPath)' != ''">
+        <DefineConstants>$(DefineConstants);QUICKLOOK_MORE_MENU</DefineConstants>
+    </PropertyGroup>
+
+    <ItemGroup Condition="'$(QuickLookCommonPath)' != ''">
+        <Reference Include="QuickLook.Common">
+            <HintPath>$(QuickLookCommonPath)</HintPath>
+            <Private>False</Private>
+        </Reference>
+    </ItemGroup>
+
+    <ItemGroup Condition="'$(QuickLookCommonPath)' == ''">
         <ProjectReference Include="..\QuickLook.Common\QuickLook.Common.csproj">
             <Project>{85FDD6BA-871D-46C8-BD64-F6BB0CB5EA95}</Project>
             <Name>QuickLook.Common</Name>
