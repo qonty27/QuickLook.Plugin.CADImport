@@ -17,7 +17,6 @@
 
 using CADImport;
 using CADImport.FaceModule;
-using CADImport.RasterImage;
 using System;
 using System.Diagnostics;
 using System.Drawing;
@@ -32,7 +31,6 @@ internal partial class CADImaging : IDisposable
 
     public CADImaging(CADPictureBox cadPictureBox)
     {
-        cadImage = null;
         position = default;
         positionPrev = default;
         imageScale = 1f;
@@ -41,8 +39,6 @@ internal partial class CADImaging : IDisposable
         currentXClickPosition = 0;
         currentYClickPosition = 0;
         isMouseDown = false;
-        textVisible = true;
-        drawingColor = true;
 
         cadPictBox = cadPictureBox;
         cadPictBox.BackColor = Color.Black;
@@ -54,12 +50,7 @@ internal partial class CADImaging : IDisposable
         cadPictBox.Size = new Size(1000, 1000);
         cadPictBox.TabStop = false;
         cadPictBox.Dock = DockStyle.Fill;
-        clipRectangle = new(cadPictureBox)
-        {
-            MultySelect = false,
-        };
-
-        navigationRefreshTimer.Tick += OnNavigationRefresh;
+        renderPollTimer.Tick += OnRenderPoll;
         cadPictBox.Paint += OnCADPictBoxPaint;
         cadPictBox.MouseWheel += OnCADPictBoxMouseWheel;
         cadPictBox.ScrollEvent += OnCADPictBoxScroll;
@@ -70,34 +61,32 @@ internal partial class CADImaging : IDisposable
         cadPictBox.MouseDoubleClick += OnCADPictBoxMouseDoubleClick;
         cadPictBox.VisibleChanged += (_, _) =>
         {
-            if (cadImage == null || cadPictBox == null)
+            if (!IsLoaded || cadPictBox == null)
                 return;
 
             if (!cadPictBox.Visible)
                 return;
 
             ResetScaling();
-            StatusUpdated?.Invoke(this, CADImagingEventArgs.NewStatusUpdatedEventArgs(RealScale));
-            RealPointUpdated?.Invoke(this, CADImagingEventArgs.NewRealPointUpdatedEventArgs(GetRealPoint((int)positionPrev.X, (int)positionPrev.Y)));
-            OffsetPointUpdated?.Invoke(this, CADImagingEventArgs.NewOffsetPointUpdatedEventArgs(GetRealPoint((int)positionPrev.X, (int)positionPrev.Y), OriginalPoint));
+            Resize();
         };
     }
 
     public void Dispose()
     {
-        navigationRefreshTimer.Stop();
-        navigationRefreshTimer.Dispose();
-        ClearNavigationFrame();
+        renderPollTimer.Stop();
+        renderPollTimer.Dispose();
+        renderWorker?.Dispose();
+        renderWorker = null;
+        navigationFrame?.Dispose();
+        navigationFrame = null;
         profile.Flush();
         cadPictBox = null;
-        cadImage?.Dispose();
-        cadImage = null;
     }
 
     private void OnCADPictBoxMouseWheel(object sender, MouseEventArgs e)
     {
         profile.Navigation("wheel");
-        RequestNavigationRefresh();
         if (e.Delta < 0)
         {
             Zoom(0.7f);
@@ -133,7 +122,7 @@ internal partial class CADImaging : IDisposable
         {
             panDragButton = e.Button;
             profile.Navigation("pan-start");
-            CursorUpdated?.Invoke(this, new CADImagingEventArgs(CADImagingEventArgs.EventType.Cursor, [Cursors.Hand]));
+            cadPictBox.Cursor = Cursors.Hand;
             currentXClickPosition = e.X;
             currentYClickPosition = e.Y;
             isMouseDown = true;
@@ -158,7 +147,6 @@ internal partial class CADImaging : IDisposable
         isMouseDown = false;
         panDragButton = MouseButtons.None;
         cadPictBox.Cursor = Cursors.Default;
-        RequestNavigationRefresh();
         cadPictBox.Invalidate();
     }
 
@@ -175,7 +163,7 @@ internal partial class CADImaging : IDisposable
 
     private void OnCADPictBoxMouseMove(object sender, MouseEventArgs e)
     {
-        if (cadImage == null)
+        if (!IsLoaded)
             return;
 
         if (isMouseDown)
@@ -184,18 +172,16 @@ internal partial class CADImaging : IDisposable
             position.Y -= currentYClickPosition - e.Y;
             currentXClickPosition = e.X;
             currentYClickPosition = e.Y;
-            RequestNavigationRefresh();
             cadPictBox.Invalidate();
             SetPictureBoxPosition(position);
         }
         positionPrev = new PointF(e.X, e.Y);
-        RealPointUpdated?.Invoke(this, CADImagingEventArgs.NewRealPointUpdatedEventArgs(GetRealPoint(e.X, e.Y)));
-        OffsetPointUpdated?.Invoke(this, CADImagingEventArgs.NewOffsetPointUpdatedEventArgs(GetRealPoint(e.X, e.Y), OriginalPoint));
+
     }
 
     private void OnCADPictBoxPaint(object sender, PaintEventArgs e)
     {
-        if (cadImage == null)
+        if (!IsLoaded)
             return;
 
         if (!cadPictBox.Visible)
@@ -203,25 +189,8 @@ internal partial class CADImaging : IDisposable
 
         var paintStart = Stopwatch.GetTimestamp();
         DrawCADImage(e.Graphics);
-        StatusUpdated?.Invoke(this, CADImagingEventArgs.NewStatusUpdatedEventArgs(RealScale));
-        profile.RecordPaint(paintStart, isMouseDown, imageScale, cadPictBox.ClientSize);
-    }
-
-    private DPoint GetRealPoint(int x, int y)
-    {
-        RectangleF tmpRect = ImageRectangleF;
-
-        try
-        {
-            if (cadImage != null)
-                return CADConst.GetRealPoint(x, y, cadImage, tmpRect);
-            else
-                return DPoint.Empty;
-        }
-        catch
-        {
-            return DPoint.Empty;
-        }
+        if (navigationFrame != null)
+            profile.RecordPaint(paintStart, isMouseDown, imageScale, cadPictBox.ClientSize);
     }
 
     private void Shift()
@@ -284,17 +253,17 @@ internal partial class CADImaging : IDisposable
 
     private void Resize()
     {
-        if (cadImage == null)
+        if (!IsLoaded)
             return;
 
-        if (cadPictBox.ClientRectangle.Height == 0 || cadImage.AbsHeight == 0)
+        if (cadPictBox.ClientRectangle.Height == 0 || drawingHeight == 0)
             return;
 
-        float wh = (float)(cadImage.AbsWidth / cadImage.AbsHeight);
-        float new_wh = cadPictBox.ClientRectangle.Width / cadPictBox.ClientRectangle.Height;
+        float wh = (float)(drawingWidth / drawingHeight);
+        float new_wh = (float)cadPictBox.ClientRectangle.Width / cadPictBox.ClientRectangle.Height;
 
-        if (cadImage is CADRasterImage)
-            visibleArea = new SizeF((float)cadImage.AbsWidth, (float)cadImage.AbsHeight);
+        if (drawingIsRaster)
+            visibleArea = new SizeF((float)drawingWidth, (float)drawingHeight);
         else
             visibleArea = cadPictBox.Size;
 
@@ -355,7 +324,7 @@ internal partial class CADImaging : IDisposable
 
     private void Zoom(float i)
     {
-        if (cadImage == null)
+        if (!IsLoaded)
         {
             return;
         }
@@ -369,43 +338,8 @@ internal partial class CADImaging : IDisposable
         cadPictBox.Invalidate();
     }
 
-    private void SetCADImageOptions()
-    {
-        cadImage.IsShowLineWeight = false;
-
-        CursorUpdated?.Invoke(this, CADImagingEventArgs.NewCursorUpdatedEventArgs(Cursors.Default));
-
-        ObjEntity.cadImage = cadImage;
-
-        SetBackColor(IsDark);
-
-        if (cadPictBox.BackColor == Color.White)
-        {
-            if (cadImage != null)
-            {
-                cadImage.DefaultColor = Color.Black;
-                cadImage.BackgroundColor = Color.White;
-            }
-        }
-        else
-        {
-            if (cadImage != null)
-            {
-                cadImage.DefaultColor = Color.White;
-                cadImage.BackgroundColor = Color.Black;
-            }
-        }
-
-        SetDrawingColors(drawingColor);
-        SetTextVisble(textVisible);
-
-        Resize();
-        SetPictureBoxPosition(position);
-    }
-
     public void Invalidate()
     {
-        ClearNavigationFrame();
         cadPictBox?.Invalidate();
     }
 }

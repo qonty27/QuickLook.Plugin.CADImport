@@ -25,43 +25,18 @@ namespace QuickLook.Plugin.CADImport;
 
 internal partial class CADImaging
 {
-    public event EventHandler<CADImagingEventArgs> StatusUpdated = null;
-
-    public event EventHandler<CADImagingEventArgs> CursorUpdated = null;
-
-    public event EventHandler<CADImagingEventArgs> RealPointUpdated = null;
-
-    public event EventHandler<CADImagingEventArgs> OffsetPointUpdated = null;
-
-    public event EventHandler<string> AfterLoaded = null;
-
-    private CADPictureBox cadPictBox = null;
-
-    private CADImage cadImage = null;
-
-    private DPoint originalPoint = new(default, default, default);
-
-    private readonly ClipRect clipRectangle = null;
-
-    private PointF positionPrev = default;
-
-    private PointF position = default;
-
+    private CADPictureBox cadPictBox;
+    private PointF positionPrev;
+    private PointF position;
     private float imageScalePrev;
-
     private float imageScale;
-
     private SizeF visibleArea;
-
     private int currentXClickPosition;
-
     private int currentYClickPosition;
-
     private bool isMouseDown;
-
-    private bool textVisible;
-
-    private bool drawingColor;
+    private double drawingWidth;
+    private double drawingHeight;
+    private bool drawingIsRaster;
 
     private float LeftImagePosition
     {
@@ -76,39 +51,8 @@ internal partial class CADImaging
     }
 
     private RectangleF ImageRectangleF => new(LeftImagePosition, TopImagePosition, visibleArea.Width * imageScale, visibleArea.Height * imageScale);
-
-    private string RealScale
-    {
-        get
-        {
-            if (cadImage != null)
-                return string.Format("{0,2:F}", visibleArea.Width * imageScale / cadImage.AbsWidth * cadImage.MMToPixelX * 100);
-            else
-                return string.Format("{0}", imageScale);
-        }
-    }
-
-    public CADImage CADImage => cadImage;
-
-    public DPoint OriginalPoint
-    {
-        get => originalPoint;
-        set => originalPoint = value;
-    }
-
-    public bool IsLoaded => cadImage != null;
-
-    public bool IsDark { get; set; } = false;
-
-    public bool IsNormalDrawMode => cadImage.DrawMode == CADDrawMode.Normal;
-
-    public bool IsBlackBackColor => cadPictBox.BackColor == Color.Black;
-
-    public string LastLoadedFilePath
-    {
-        get => CADImage.LastLoadedFilePath;
-        set => CADImage.LastLoadedFilePath = value;
-    }
+    public bool IsLoaded => renderWorker != null;
+    public bool IsDark { get; set; }
 }
 
 public class CADImagingEventArgs : EventArgs

@@ -15,185 +15,61 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-using CADImport;
+using System;
 using System.Diagnostics;
 using System.Drawing;
-using System.Windows.Forms;
 
 namespace QuickLook.Plugin.CADImport;
 
 internal partial class CADImaging
 {
-    public bool SetDrawingColors(bool val)
-    {
-        if (val)
-            SetNormalColor();
-        else
-            SetBlackColor();
-
-        return IsNormalDrawMode;
-    }
-
-    public bool SetBackColor(bool val)
-    {
-        if (val)
-            SetBlackRender();
-        else
-            SetWhiteRender();
-
-        return IsBlackBackColor;
-    }
-
     public void LoadFile(string fileName)
     {
         var loadStart = Stopwatch.GetTimestamp();
         profile.BeginLoad(fileName);
-        navigationRefreshTimer.Stop();
-        ClearNavigationFrame();
-        navigationCacheDisabled = false;
-        overscanDisabled = false;
-        if (fileName != null)
+        renderPollTimer.Stop();
+        renderWorker?.Dispose();
+        renderWorker = null;
+        navigationFrame?.Dispose();
+        navigationFrame = null;
+        lastRequested = null;
+        renderError = null;
+        imageScale = 1f;
+        imageScalePrev = 1f;
+        position = new PointF();
+        cadPictBox.BackColor = IsDark ? Color.Black : Color.White;
+
+        var worker = new CadRenderWorker(fileName, cadPictBox.BackColor);
+        try
         {
-            if (cadImage != null)
-            {
-                cadImage.Dispose();
-                cadImage = null;
-            }
-
-            CursorUpdated?.Invoke(this, CADImagingEventArgs.NewCursorUpdatedEventArgs(Cursors.WaitCursor));
-
-            imageScale = 1f;
-            imageScalePrev = 1f;
-            position = new PointF();
-            var createStart = Stopwatch.GetTimestamp();
-            cadImage = CADImage.CreateImageByExtension(fileName);
-            profile.Record("load.create", createStart);
+            // Synchronous initialization for comparable loading times;
+            // all engine operations belong to the worker thread.
+            worker.WaitUntilLoaded();
+            drawingWidth = worker.Width;
+            drawingHeight = worker.Height;
+            drawingIsRaster = worker.IsRaster;
+            profile.Note("async.load.create ms=" + worker.CreateMs.ToString("F3", System.Globalization.CultureInfo.InvariantCulture));
+            profile.Note("async.load.read ms=" + worker.ReadMs.ToString("F3", System.Globalization.CultureInfo.InvariantCulture));
+            renderWorker = worker;
+            Resize();
+            SetPictureBoxPosition(position);
+            profile.Record("load.total", loadStart);
+            renderPollTimer.Start();
         }
-
-        if (cadImage != null)
+        catch
         {
-            var readStart = Stopwatch.GetTimestamp();
-            if (CADConst.IsWebPath(fileName))
-                cadImage.LoadFromWeb(fileName);
-            else
-                cadImage.LoadFromFile(fileName);
-            profile.Record("load.read", readStart);
+            renderWorker = null;
+            worker.Dispose();
+            throw;
         }
-        LastLoadedFilePath = fileName;
-
-        var optionsStart = Stopwatch.GetTimestamp();
-        SetCADImageOptions();
-        profile.Record("load.options", optionsStart);
-
-        AfterLoaded?.Invoke(this, fileName);
-        profile.Record("load.total", loadStart);
     }
 
     public void ResetScaling()
     {
-        navigationRefreshTimer.Stop();
-        ClearNavigationFrame();
         imageScale = 1f;
         imageScalePrev = 1f;
         LeftImagePosition = (cadPictBox.ClientRectangle.Width - visibleArea.Width) / 2f;
         TopImagePosition = (cadPictBox.ClientRectangle.Height - visibleArea.Height) / 2f;
         cadPictBox.Invalidate();
-    }
-
-    public void ZoomIn()
-    {
-        Zoom(1.3f);
-        Shift();
-        SetPictureBoxPosition(position);
-    }
-
-    public void ZoomOut()
-    {
-        Zoom(0.7f);
-        Shift();
-        SetPictureBoxPosition(position);
-    }
-
-    public void ZoomFit(float scaleRatio = 1f)
-    {
-        Zoom(scaleRatio);
-        Shift();
-        SetPictureBoxPosition(position);
-    }
-
-    public void SetWhiteRender()
-    {
-        ClearNavigationFrame();
-        cadPictBox.BackColor = Color.White;
-
-        if (cadImage != null)
-        {
-            cadImage.Painter.Settings.DefaultColor = Color.Black.ToArgb();
-            cadImage.Painter.Settings.BackgroundColor = Color.White.ToArgb();
-        }
-
-        if (clipRectangle != null)
-        {
-            clipRectangle.Color = Color.Black;
-        }
-    }
-
-    public void SetBlackRender()
-    {
-        ClearNavigationFrame();
-        cadPictBox.BackColor = Color.Black;
-
-        if (cadImage != null)
-        {
-            cadImage.Painter.Settings.DefaultColor = Color.White.ToArgb();
-            cadImage.Painter.Settings.BackgroundColor = Color.Black.ToArgb();
-        }
-
-        if (clipRectangle != null)
-        {
-            clipRectangle.Color = Color.White;
-        }
-    }
-
-    public void SetNormalColor()
-    {
-        ClearNavigationFrame();
-        if (cadImage == null)
-        {
-            return;
-        }
-
-        cadImage.DrawMode = CADDrawMode.Normal;
-        cadPictBox.Invalidate();
-    }
-
-    public void SetBlackColor()
-    {
-        ClearNavigationFrame();
-        if (cadImage == null)
-        {
-            return;
-        }
-
-        cadImage.DrawMode = CADDrawMode.Black;
-        cadPictBox.Invalidate();
-    }
-
-    public bool SetTextVisble(bool isTextVisible)
-    {
-        ClearNavigationFrame();
-        textVisible = isTextVisible;
-        cadImage.TextVisible = isTextVisible;
-        cadPictBox.Invalidate();
-        return textVisible;
-    }
-
-    public bool InvertTextVisble()
-    {
-        ClearNavigationFrame();
-        textVisible = !textVisible;
-        cadImage.TextVisible = textVisible;
-        cadPictBox.Invalidate();
-        return textVisible;
     }
 }
