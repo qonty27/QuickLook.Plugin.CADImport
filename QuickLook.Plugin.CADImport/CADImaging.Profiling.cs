@@ -60,6 +60,8 @@ internal sealed class RenderProfile
         {
         }
 
+        Note("build.variant=V5.1-overview mvid=" + typeof(CADImaging).Module.ModuleVersionId +
+            " engine=" + typeof(global::CADImport.CADImage).Assembly.GetName().Version);
         Note("load.begin ext=" + extension + " bytes=" + bytes.ToString(CultureInfo.InvariantCulture));
     }
 

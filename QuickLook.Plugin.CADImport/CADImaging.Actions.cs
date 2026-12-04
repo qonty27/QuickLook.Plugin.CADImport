@@ -30,9 +30,7 @@ internal partial class CADImaging
         renderPollTimer.Stop();
         renderWorker?.Dispose();
         renderWorker = null;
-        navigationFrame?.Dispose();
-        navigationFrame = null;
-        lastRequested = null;
+        ClearNavigationFrames();
         renderError = null;
         imageScale = 1f;
         imageScalePrev = 1f;

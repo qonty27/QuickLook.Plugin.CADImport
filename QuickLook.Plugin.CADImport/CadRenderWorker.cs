@@ -39,6 +39,8 @@ internal sealed class CadRenderWorker : IDisposable
     private Exception loadError;
     private CadRenderRequest pending;
     private CadRenderResult completed;
+    private CadRenderRequest pendingOverview;
+    private CadRenderResult completedOverview;
 
     public double Width { get; private set; }
     public double Height { get; private set; }
@@ -72,7 +74,10 @@ internal sealed class CadRenderWorker : IDisposable
         {
             if (stopped)
                 return;
-            pending = request;
+            if (request.IsOverview)
+                pendingOverview = request;
+            else
+                pending = request;
             Monitor.PulseAll(gate);
         }
     }
@@ -87,6 +92,16 @@ internal sealed class CadRenderWorker : IDisposable
         }
     }
 
+    public CadRenderResult TakeOverviewResult()
+    {
+        lock (gate)
+        {
+            var result = completedOverview;
+            completedOverview = null;
+            return result;
+        }
+    }
+
     public void Dispose()
     {
         // Do not wait for an in-flight native call on the UI thread.
@@ -94,8 +109,11 @@ internal sealed class CadRenderWorker : IDisposable
         {
             stopped = true;
             pending = null;
+            pendingOverview = null;
             completed?.Bitmap?.Dispose();
+            completedOverview?.Bitmap?.Dispose();
             completed = null;
+            completedOverview = null;
             Monitor.PulseAll(gate);
         }
     }
@@ -141,12 +159,22 @@ internal sealed class CadRenderWorker : IDisposable
                 CadRenderRequest request;
                 lock (gate)
                 {
-                    while (!stopped && pending == null)
+                    while (!stopped && pending == null && pendingOverview == null)
                         Monitor.Wait(gate);
                     if (stopped)
                         break;
-                    request = pending;
-                    pending = null;
+                    // One non-coalesced overview request per drawing; all
+                    // subsequent detail requests use the original latest slot.
+                    if (pendingOverview != null)
+                    {
+                        request = pendingOverview;
+                        pendingOverview = null;
+                    }
+                    else
+                    {
+                        request = pending;
+                        pending = null;
+                    }
                 }
 
                 var result = Render(image, request);
@@ -157,8 +185,16 @@ internal sealed class CadRenderWorker : IDisposable
                         result.Bitmap?.Dispose();
                         break;
                     }
-                    completed?.Bitmap?.Dispose();
-                    completed = result;
+                    if (request.IsOverview)
+                    {
+                        completedOverview?.Bitmap?.Dispose();
+                        completedOverview = result;
+                    }
+                    else
+                    {
+                        completed?.Bitmap?.Dispose();
+                        completed = result;
+                    }
                 }
             }
         }
@@ -224,15 +260,17 @@ internal sealed class CadRenderRequest
     public Size Size { get; }
     public float DpiX { get; }
     public float DpiY { get; }
+    public bool IsOverview { get; }
     public long Created { get; } = Stopwatch.GetTimestamp();
 
-    public CadRenderRequest(long sequence, RectangleF view, Size size, float dpiX, float dpiY)
+    public CadRenderRequest(long sequence, RectangleF view, Size size, float dpiX, float dpiY, bool isOverview = false)
     {
         Sequence = sequence;
         View = view;
         Size = size;
         DpiX = dpiX;
         DpiY = dpiY;
+        IsOverview = isOverview;
     }
 
     public bool Matches(RectangleF view, Size size, float dpiX, float dpiY)

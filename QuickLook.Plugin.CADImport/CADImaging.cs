@@ -78,8 +78,7 @@ internal partial class CADImaging : IDisposable
         renderPollTimer.Dispose();
         renderWorker?.Dispose();
         renderWorker = null;
-        navigationFrame?.Dispose();
-        navigationFrame = null;
+        ClearNavigationFrames();
         profile.Flush();
         cadPictBox = null;
     }
@@ -189,7 +188,7 @@ internal partial class CADImaging : IDisposable
 
         var paintStart = Stopwatch.GetTimestamp();
         DrawCADImage(e.Graphics);
-        if (navigationFrame != null)
+        if (navigationFrame != null || overviewFrame != null)
             profile.RecordPaint(paintStart, isMouseDown, imageScale, cadPictBox.ClientSize);
     }
 
