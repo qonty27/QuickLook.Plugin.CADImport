@@ -84,6 +84,7 @@ internal partial class CADImaging : IDisposable
 
     public void Dispose()
     {
+        profile.Flush();
         cadPictBox = null;
         cadImage?.Dispose();
         cadImage = null;
@@ -91,6 +92,7 @@ internal partial class CADImaging : IDisposable
 
     private void OnCADPictBoxMouseWheel(object sender, MouseEventArgs e)
     {
+        profile.Navigation("wheel");
         if (e.Delta < 0)
         {
             Zoom(0.7f);
@@ -125,6 +127,7 @@ internal partial class CADImaging : IDisposable
         if (!isMouseDown && e.Button == PanButtonSettings.Get())
         {
             panDragButton = e.Button;
+            profile.Navigation("pan-start");
             CursorUpdated?.Invoke(this, new CADImagingEventArgs(CADImagingEventArgs.EventType.Cursor, [Cursors.Hand]));
             currentXClickPosition = e.X;
             currentYClickPosition = e.Y;
@@ -146,6 +149,7 @@ internal partial class CADImaging : IDisposable
 
     private void EndPan()
     {
+        profile.Navigation("pan-end");
         isMouseDown = false;
         panDragButton = MouseButtons.None;
         cadPictBox.Cursor = Cursors.Default;
@@ -159,6 +163,7 @@ internal partial class CADImaging : IDisposable
             return;
         }
 
+        profile.Navigation("reset");
         ResetScaling();
     }
 
@@ -189,8 +194,10 @@ internal partial class CADImaging : IDisposable
         if (!cadPictBox.Visible)
             return;
 
+        var paintStart = Stopwatch.GetTimestamp();
         DrawCADImage(e.Graphics);
         StatusUpdated?.Invoke(this, CADImagingEventArgs.NewStatusUpdatedEventArgs(RealScale));
+        profile.RecordPaint(paintStart, isMouseDown, imageScale, cadPictBox.ClientSize);
     }
 
     private DPoint GetRealPoint(int x, int y)
@@ -219,16 +226,28 @@ internal partial class CADImaging : IDisposable
 
     private void DrawCADImage(Graphics g)
     {
+        var setupStart = Stopwatch.GetTimestamp();
         try
         {
             Shift();
             RectangleF tmp = ImageRectangleF;
             SetSizePictureBox(new Size((int)tmp.Width, (int)tmp.Height));
             SetPictureBoxPosition(position);
-            cadImage.Draw(g, tmp, cadPictBox);
+            profile.Record("draw.setup", setupStart);
+
+            var drawStart = Stopwatch.GetTimestamp();
+            try
+            {
+                cadImage.Draw(g, tmp, cadPictBox);
+            }
+            finally
+            {
+                profile.Record("draw.engine", drawStart);
+            }
         }
-        catch
+        catch (Exception ex)
         {
+            profile.Note("draw.error " + ex.GetType().Name);
         }
     }
 

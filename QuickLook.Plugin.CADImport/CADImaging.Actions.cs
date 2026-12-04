@@ -16,6 +16,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 using CADImport;
+using System.Diagnostics;
 using System.Drawing;
 using System.Windows.Forms;
 
@@ -45,6 +46,8 @@ internal partial class CADImaging
 
     public void LoadFile(string fileName)
     {
+        var loadStart = Stopwatch.GetTimestamp();
+        profile.BeginLoad(fileName);
         if (fileName != null)
         {
             if (cadImage != null)
@@ -58,21 +61,28 @@ internal partial class CADImaging
             imageScale = 1f;
             imageScalePrev = 1f;
             position = new PointF();
+            var createStart = Stopwatch.GetTimestamp();
             cadImage = CADImage.CreateImageByExtension(fileName);
+            profile.Record("load.create", createStart);
         }
 
         if (cadImage != null)
         {
+            var readStart = Stopwatch.GetTimestamp();
             if (CADConst.IsWebPath(fileName))
                 cadImage.LoadFromWeb(fileName);
             else
                 cadImage.LoadFromFile(fileName);
+            profile.Record("load.read", readStart);
         }
         LastLoadedFilePath = fileName;
 
+        var optionsStart = Stopwatch.GetTimestamp();
         SetCADImageOptions();
+        profile.Record("load.options", optionsStart);
 
         AfterLoaded?.Invoke(this, fileName);
+        profile.Record("load.total", loadStart);
     }
 
     public void ResetScaling()
