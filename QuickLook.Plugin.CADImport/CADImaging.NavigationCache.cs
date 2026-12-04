@@ -17,6 +17,7 @@
 
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
@@ -28,8 +29,11 @@ internal partial class CADImaging
     private const long MaxCachePixels = 16L * 1024 * 1024;
     private readonly Timer renderPollTimer = new Timer { Interval = 16 };
     private CadRenderWorker renderWorker;
-    private Bitmap navigationFrame;
-    private CadRenderRequest frameRequest;
+    private CadRenderResult detailFrame;
+    private Bitmap navigationFrame => detailFrame?.Bitmap;
+    private CadRenderRequest frameRequest => detailFrame?.Request;
+    private readonly List<CadRenderResult> scaleHistory = new List<CadRenderResult>();
+    private const int MaxHistoryFrames = 6;
     private CadRenderRequest lastRequested;
     private long nextSequence;
     private string renderError;
@@ -54,6 +58,7 @@ internal partial class CADImaging
             {
                 overviewFrame?.Bitmap?.Dispose();
                 overviewFrame = overview;
+                TrimHistory();
                 profile.Note("cache.overview captured seq=" + overview.Request.Sequence +
                     " size=" + overview.Bitmap.Width + "x" + overview.Bitmap.Height);
             }
@@ -80,43 +85,18 @@ internal partial class CADImaging
 
         if (result.Bitmap != null)
         {
-            var currentView = ImageRectangleF;
-            var size = cadPictBox.ClientSize;
-            var viewport = new RectangleF(0, 0, size.Width, size.Height);
-            var incoming = GetCoverage(result.Bitmap, result.Request, currentView, size);
-            var previous = navigationFrame == null ? RectangleF.Empty :
-                GetCoverage(navigationFrame, frameRequest, currentView, size);
-
-            // A stale frame must not replace a native-scale frame which
-            // already covers the current screen. Never reject the current
-            // requested camera, so the final view can always settle.
-            bool current = result.Request.View == currentView && result.Request.Size == size;
-            bool reject = !current && navigationFrame != null &&
-                SameScale(frameRequest, currentView) && previous.Contains(viewport) &&
-                (!SameScale(result.Request, currentView) || !incoming.Contains(viewport));
-            // If neither frame covers the screen, keep useful overlap rather
-            // than replacing it with a result far outside the current view.
-            if (!current && navigationFrame != null &&
-                Area(incoming) < 0.30 * Area(viewport) && Area(previous) > Area(incoming))
-                reject = true;
-
-            if (reject)
-            {
-                result.Bitmap.Dispose();
-                profile.Note("cache.stale_rejected seq=" + result.Request.Sequence);
-                if (ReferenceEquals(lastRequested, result.Request))
-                    lastRequested = null;
-            }
-            else
-            {
-                navigationFrame?.Dispose();
-                navigationFrame = result.Bitmap;
-                frameRequest = result.Request;
-                renderError = null;
-                profile.Note("cache.detail_captured seq=" + frameRequest.Sequence +
-                    " size=" + navigationFrame.Width + "x" + navigationFrame.Height +
-                    " padding=" + frameRequest.Padding.X + "," + frameRequest.Padding.Y);
-            }
+            // Retain completed frames, even if the camera has already moved.
+            // Selection is independent from arrival order and occurs in Paint.
+            var old = detailFrame;
+            detailFrame = result;
+            renderError = null;
+            if (old != null)
+                RememberFrame(old);
+            TrimHistory();
+            profile.Note("cache.detail_captured seq=" + frameRequest.Sequence +
+                " size=" + navigationFrame.Width + "x" + navigationFrame.Height +
+                " padding=" + frameRequest.Padding.X + "," + frameRequest.Padding.Y +
+                " history=" + scaleHistory.Count);
         }
         else
         {
@@ -127,13 +107,70 @@ internal partial class CADImaging
 
     private void ClearNavigationFrames()
     {
-        navigationFrame?.Dispose();
-        navigationFrame = null;
-        frameRequest = null;
+        detailFrame?.Bitmap?.Dispose();
+        detailFrame = null;
+        foreach (var frame in scaleHistory)
+            frame.Bitmap.Dispose();
+        scaleHistory.Clear();
         overviewFrame?.Bitmap?.Dispose();
         overviewFrame = null;
         overviewRequested = false;
         lastRequested = null;
+    }
+
+    private void RememberFrame(CadRenderResult frame)
+    {
+        // Keep different scales or substantially different drawing regions.
+        // Overlapping frames at approximately the same zoom are redundant.
+        if (SimilarFrame(frame, detailFrame))
+        {
+            frame.Bitmap.Dispose();
+            return;
+        }
+        for (int i = scaleHistory.Count - 1; i >= 0; --i)
+        {
+            if (!SimilarFrame(scaleHistory[i], frame) &&
+                !SimilarFrame(scaleHistory[i], detailFrame))
+                continue;
+            scaleHistory[i].Bitmap.Dispose();
+            scaleHistory.RemoveAt(i);
+        }
+        scaleHistory.Insert(0, frame);
+    }
+
+    private static bool SimilarFrame(CadRenderResult a, CadRenderResult b)
+    {
+        if (a == null || b == null)
+            return false;
+        double ratioX = (double)a.Request.View.Width / b.Request.View.Width;
+        double ratioY = (double)a.Request.View.Height / b.Request.View.Height;
+        if (ratioX < 0.9 || ratioX > 1.1 || ratioY < 0.9 || ratioY > 1.1 ||
+            Math.Abs(a.Request.DpiX - b.Request.DpiX) >= 0.1f ||
+            Math.Abs(a.Request.DpiY - b.Request.DpiY) >= 0.1f)
+            return false;
+        var coverage = GetCoverage(b.Bitmap, b.Request, a.Request.View, a.Request.Size);
+        return Area(coverage) >= 0.85 * a.Request.Size.Width * a.Request.Size.Height;
+    }
+
+    private static long FramePixels(CadRenderResult frame)
+    {
+        return frame == null ? 0 : (long)frame.Bitmap.Width * frame.Bitmap.Height;
+    }
+
+    private void TrimHistory()
+    {
+        long pixels = FramePixels(detailFrame) + FramePixels(overviewFrame);
+        foreach (var frame in scaleHistory)
+            pixels += FramePixels(frame);
+        while (scaleHistory.Count > MaxHistoryFrames ||
+            (scaleHistory.Count > 0 && pixels > MaxCachePixels))
+        {
+            int last = scaleHistory.Count - 1;
+            var frame = scaleHistory[last];
+            pixels -= FramePixels(frame);
+            frame.Bitmap.Dispose();
+            scaleHistory.RemoveAt(last);
+        }
     }
 
     private static string DescribeView(RectangleF view)
@@ -199,22 +236,94 @@ internal partial class CADImaging
             Math.Abs((double)view.Height / request.View.Height - 1) < 0.00001;
     }
 
-    private bool CanReuseOverscan(Graphics g, RectangleF view, Size size)
+    private static bool CanReuseOverscan(CadRenderResult frame, Graphics g, RectangleF view, Size size)
     {
-        if (navigationFrame == null || !SameScale(frameRequest, view) ||
-            Math.Abs(frameRequest.DpiX - g.DpiX) >= 0.1f ||
-            Math.Abs(frameRequest.DpiY - g.DpiY) >= 0.1f)
+        if (frame == null || !SameScale(frame.Request, view) ||
+            Math.Abs(frame.Request.DpiX - g.DpiX) >= 0.1f ||
+            Math.Abs(frame.Request.DpiY - g.DpiY) >= 0.1f)
             return false;
-
-        // Start refreshing before the cache reaches its edge, but avoid
-        // requesting a full vector redraw for every small pan.
-        double x = view.X - frameRequest.RenderView.X;
-        double y = view.Y - frameRequest.RenderView.Y;
-        double marginX = frameRequest.Padding.X / 2.0;
-        double marginY = frameRequest.Padding.Y / 2.0;
+        var request = frame.Request;
+        double x = view.X - request.RenderView.X;
+        double y = view.Y - request.RenderView.Y;
+        double marginX = request.Padding.X / 2.0;
+        double marginY = request.Padding.Y / 2.0;
         return x <= -marginX && y <= -marginY &&
-            x + navigationFrame.Width >= size.Width + marginX &&
-            y + navigationFrame.Height >= size.Height + marginY;
+            x + frame.Bitmap.Width >= size.Width + marginX &&
+            y + frame.Bitmap.Height >= size.Height + marginY;
+    }
+
+    private static double FrameScore(CadRenderResult frame, RectangleF view, Size size, RectangleF region)
+    {
+        if (frame == null)
+            return 0;
+        var covered = RectangleF.Intersect(GetCoverage(frame.Bitmap, frame.Request, view, size), region);
+        if (covered.Width <= 0 || covered.Height <= 0)
+            return 0;
+
+        double sx = (double)view.Width / frame.Request.RenderView.Width;
+        double sy = (double)view.Height / frame.Request.RenderView.Height;
+        // Prefer useful pixel density: upscaling is expensive in lost detail,
+        // moderate downscaling is less objectionable, extreme downscaling
+        // still risks losing thin strokes. Score only the visible area.
+        double upscale = Math.Max(1, Math.Max(sx, sy));
+        double downscale = Math.Min(1, Math.Min(sx, sy));
+        return Area(covered) / upscale * Math.Pow(downscale, 0.35);
+    }
+
+    private CadRenderResult ChooseFrame(RectangleF view, Size size, RectangleF region, CadRenderResult exclude = null)
+    {
+        CadRenderResult best = null;
+        double score = 0;
+        ConsiderFrame(detailFrame, exclude, view, size, region, ref best, ref score);
+        foreach (var frame in scaleHistory)
+            ConsiderFrame(frame, exclude, view, size, region, ref best, ref score);
+        ConsiderFrame(overviewFrame, exclude, view, size, region, ref best, ref score);
+        return best;
+    }
+
+    private static void ConsiderFrame(CadRenderResult frame, CadRenderResult exclude, RectangleF view,
+        Size size, RectangleF region, ref CadRenderResult best, ref double score)
+    {
+        if (frame == null || ReferenceEquals(frame, exclude))
+            return;
+        double candidate = FrameScore(frame, view, size, region);
+        if (candidate > score)
+        {
+            best = frame;
+            score = candidate;
+        }
+    }
+
+    private CadRenderResult FindExactFrame(Graphics g, RectangleF view, Size size)
+    {
+        if (detailFrame != null && detailFrame.Request.Matches(view, size, g.DpiX, g.DpiY))
+            return detailFrame;
+        foreach (var frame in scaleHistory)
+            if (frame.Request.Matches(view, size, g.DpiX, g.DpiY))
+                return frame;
+        if (overviewFrame != null && overviewFrame.Request.Matches(view, size, g.DpiX, g.DpiY))
+            return overviewFrame;
+        return null;
+    }
+
+    private void FillRegion(Graphics g, RectangleF view, Size size, RectangleF region, CadRenderResult primary)
+    {
+        if (region.Width <= 0 || region.Height <= 0)
+            return;
+        var fill = ChooseFrame(view, size, region, primary);
+        if (fill == null)
+            return;
+
+        // A more detailed historical tile may only cover part of this strip.
+        // Keep the overview below it to avoid newly exposed blank areas.
+        if (overviewFrame != null && !ReferenceEquals(overviewFrame, fill) &&
+            !ReferenceEquals(overviewFrame, primary) &&
+            !GetCoverage(fill.Bitmap, fill.Request, view, size).Contains(region))
+            DrawTransformedFrame(g, overviewFrame.Bitmap, overviewFrame.Request, view, size, region);
+
+        DrawTransformedFrame(g, fill.Bitmap, fill.Request, view, size, region);
+        if (!ReferenceEquals(fill, overviewFrame) && !ReferenceEquals(fill, detailFrame))
+            profile.Note("cache.history_fill seq=" + fill.Request.Sequence);
     }
 
     private void DrawNavigationFrame(Graphics g, RectangleF view)
@@ -231,11 +340,14 @@ internal partial class CADImaging
 
         RequestOverview(g, view, size);
 
-        bool reuseOverscan = CanReuseOverscan(g, view, size);
-        bool exactOverview = overviewFrame != null &&
-            overviewFrame.Request.Matches(view, size, g.DpiX, g.DpiY);
+        var viewport = new RectangleF(0, 0, size.Width, size.Height);
+        var exact = FindExactFrame(g, view, size);
+        var primary = exact ?? ChooseFrame(view, size, viewport);
+        bool reuseOverscan = CanReuseOverscan(primary, g, view, size);
 
-        if (!reuseOverscan && !exactOverview &&
+        // A matching native-resolution frame is a valid final image.
+        // Otherwise request the exact current camera as in V5.2.
+        if (exact == null && !reuseOverscan &&
             (lastRequested == null || !lastRequested.Matches(view, size, g.DpiX, g.DpiY)))
         {
             lastRequested = new CadRenderRequest(++nextSequence, view, size, g.DpiX, g.DpiY);
@@ -246,60 +358,42 @@ internal partial class CADImaging
         if (reuseOverscan)
             profile.Note("cache.overscan_reuse");
 
-        if (navigationFrame == null && overviewFrame == null)
+        if (primary == null)
         {
-            using (var brush = new SolidBrush(IsDark ? Color.White : Color.Black))
-                g.DrawString(renderError == null ? "Rendering CAD preview..." : "CAD render failed: " + renderError,
-                    SystemFonts.MessageBoxFont, brush, 12, 12);
+            if (detailFrame == null && overviewFrame == null && scaleHistory.Count == 0)
+            {
+                using (var brush = new SolidBrush(IsDark ? Color.White : Color.Black))
+                    g.DrawString(renderError == null ? "Rendering CAD preview..." : "CAD render failed: " + renderError,
+                        SystemFonts.MessageBoxFont, brush, 12, 12);
+            }
             return;
         }
 
         var start = Stopwatch.GetTimestamp();
-        if (navigationFrame != null && frameRequest.Matches(view, size, g.DpiX, g.DpiY))
+        bool fromHistory = !ReferenceEquals(primary, detailFrame) && !ReferenceEquals(primary, overviewFrame);
+        if (fromHistory)
+            profile.Note("cache.history_selected seq=" + primary.Request.Sequence);
+
+        if (exact != null)
         {
-            g.DrawImageUnscaled(navigationFrame, -frameRequest.Padding.X, -frameRequest.Padding.Y);
-            profile.Record("draw.cache_exact", start);
+            g.DrawImageUnscaled(exact.Bitmap, -exact.Request.Padding.X, -exact.Request.Padding.Y);
+            profile.Record(fromHistory ? "draw.cache_history_exact" :
+                ReferenceEquals(exact, overviewFrame) ? "draw.cache_overview_exact" : "draw.cache_exact", start);
             return;
         }
 
-        // An exact overview is particularly useful on a zoom reset.
-        if (exactOverview)
-        {
-            g.DrawImageUnscaled(overviewFrame.Bitmap, 0, 0);
-            profile.Record("draw.cache_overview_exact", start);
-            return;
-        }
-
-        var viewport = new RectangleF(0, 0, size.Width, size.Height);
-        var coverage = navigationFrame == null ? RectangleF.Empty :
-            GetCoverage(navigationFrame, frameRequest, view, size);
-
-        // Draw the overview only if the detailed frame cannot cover the screen.
-        // Overlay the newest detail last, retaining its native resolution.
-        if (overviewFrame != null && !coverage.Contains(viewport))
+        var coverage = GetCoverage(primary.Bitmap, primary.Request, view, size);
+        if (!coverage.Contains(viewport))
         {
             long fillStart = Stopwatch.GetTimestamp();
-            // The overview is opaque; restrict resampling to the uncovered
-            // strips instead of scaling a full screen and painting over it.
-            if (coverage.IsEmpty)
-                DrawTransformedFrame(g, overviewFrame.Bitmap, overviewFrame.Request, view, size);
-            else
-            {
-                DrawTransformedFrame(g, overviewFrame.Bitmap, overviewFrame.Request, view, size,
-                    RectangleF.FromLTRB(0, 0, size.Width, coverage.Top));
-                DrawTransformedFrame(g, overviewFrame.Bitmap, overviewFrame.Request, view, size,
-                    RectangleF.FromLTRB(0, coverage.Bottom, size.Width, size.Height));
-                DrawTransformedFrame(g, overviewFrame.Bitmap, overviewFrame.Request, view, size,
-                    RectangleF.FromLTRB(0, coverage.Top, coverage.Left, coverage.Bottom));
-                DrawTransformedFrame(g, overviewFrame.Bitmap, overviewFrame.Request, view, size,
-                    RectangleF.FromLTRB(coverage.Right, coverage.Top, size.Width, coverage.Bottom));
-            }
+            FillRegion(g, view, size, RectangleF.FromLTRB(0, 0, size.Width, coverage.Top), primary);
+            FillRegion(g, view, size, RectangleF.FromLTRB(0, coverage.Bottom, size.Width, size.Height), primary);
+            FillRegion(g, view, size, RectangleF.FromLTRB(0, coverage.Top, coverage.Left, coverage.Bottom), primary);
+            FillRegion(g, view, size, RectangleF.FromLTRB(coverage.Right, coverage.Top, size.Width, coverage.Bottom), primary);
             profile.Record("draw.cache_fill", fillStart);
         }
 
-        if (navigationFrame != null)
-            DrawTransformedFrame(g, navigationFrame, frameRequest, view, size);
-
+        DrawTransformedFrame(g, primary.Bitmap, primary.Request, view, size);
         profile.Record("draw.cache_transform", start);
     }
 
